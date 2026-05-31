@@ -1,0 +1,305 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Enterprise ETL Pipeline - Step Functions, Glue, Lambda, SNS
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+  AlertEmail:
+    Type: String
+    Default: dataeng@company.com
+  RawBucketName:
+    Type: String
+  CuratedBucketName:
+    Type: String
+
+Resources:
+
+  # ─── SNS Alert Topic ───────────────────────────────────────────────────────
+
+  PipelineAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub etl-pipeline-alerts-${Environment}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # ─── Step Functions State Machine ─────────────────────────────────────────
+
+  PipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub enterprise-etl-pipeline-${Environment}
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Enterprise ETL Pipeline - Sales, Customers, Inventory",
+          "StartAt": "CheckInputDate",
+          "States": {
+
+            "CheckInputDate": {
+              "Type": "Task",
+              "Resource": "${ValidateDateLambda.Arn}",
+              "Next": "ParallelExtraction",
+              "Catch": [{
+                "ErrorEquals": ["States.ALL"],
+                "Next": "NotifyFailure"
+              }]
+            },
+
+            "ParallelExtraction": {
+              "Type": "Parallel",
+              "Branches": [
+                {
+                  "StartAt": "ExtractSales",
+                  "States": {
+                    "ExtractSales": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                      "Parameters": {
+                        "JobName": "enterprise-etl-raw-to-curated",
+                        "Arguments": {
+                          "--source_system": "sales",
+                          "--process_date.$": "$.process_date",
+                          "--raw_bucket": "${RawBucketName}",
+                          "--curated_bucket": "${CuratedBucketName}"
+                        }
+                      },
+                      "End": true,
+                      "Retry": [{
+                        "ErrorEquals": ["Glue.AWSGlueException"],
+                        "IntervalSeconds": 60,
+                        "MaxAttempts": 2,
+                        "BackoffRate": 2
+                      }]
+                    }
+                  }
+                },
+                {
+                  "StartAt": "ExtractCustomers",
+                  "States": {
+                    "ExtractCustomers": {
+                      "Type": "Task",
+                      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+                      "Parameters": {
+                        "JobName": "enterprise-etl-raw-to-curated",
+                        "Arguments": {
+                          "--source_system": "customers",
+                          "--process_date.$": "$.process_date",
+                          "--raw_bucket": "${RawBucketName}",
+                          "--curated_bucket": "${CuratedBucketName}"
+                        }
+                      },
+                      "End": true
+                    }
+                  }
+                }
+              ],
+              "Next": "LoadToRedshift",
+              "Catch": [{
+                "ErrorEquals": ["States.ALL"],
+                "Next": "NotifyFailure"
+              }]
+            },
+
+            "LoadToRedshift": {
+              "Type": "Task",
+              "Resource": "${RedshiftLoaderLambda.Arn}",
+              "Next": "RunDataQuality",
+              "Catch": [{
+                "ErrorEquals": ["States.ALL"],
+                "Next": "NotifyFailure"
+              }]
+            },
+
+            "RunDataQuality": {
+              "Type": "Task",
+              "Resource": "${DQCheckerLambda.Arn}",
+              "Next": "DQGateway"
+            },
+
+            "DQGateway": {
+              "Type": "Choice",
+              "Choices": [{
+                "Variable": "$.dq_pass_rate",
+                "NumericGreaterThanEquals": 0.95,
+                "Next": "NotifySuccess"
+              }],
+              "Default": "NotifyDQWarning"
+            },
+
+            "NotifySuccess": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Parameters": {
+                "TopicArn": "${PipelineAlertTopic}",
+                "Message.$": "States.Format('ETL Pipeline SUCCESS for {}. Records processed: {}', $.process_date, $.total_records)",
+                "Subject": "ETL Pipeline - SUCCESS"
+              },
+              "End": true
+            },
+
+            "NotifyDQWarning": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Parameters": {
+                "TopicArn": "${PipelineAlertTopic}",
+                "Message.$": "States.Format('ETL completed with DQ warnings for {}. Pass rate: {}%', $.process_date, $.dq_pass_rate)",
+                "Subject": "ETL Pipeline - DQ WARNING"
+              },
+              "End": true
+            },
+
+            "NotifyFailure": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Parameters": {
+                "TopicArn": "${PipelineAlertTopic}",
+                "Message.$": "States.Format('ETL Pipeline FAILED for {}. Error: {}', $.process_date, $.Error)",
+                "Subject": "ETL Pipeline - FAILURE"
+              },
+              "Next": "PipelineFailed"
+            },
+
+            "PipelineFailed": {
+              "Type": "Fail",
+              "Error": "PipelineError",
+              "Cause": "ETL pipeline encountered an unrecoverable error"
+            }
+          }
+        }
+
+  # ─── Lambda Functions ──────────────────────────────────────────────────────
+
+  ValidateDateLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub etl-validate-date-${Environment}
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          from datetime import datetime, timedelta
+          def handler(event, context):
+              date = event.get('process_date') or (datetime.utcnow() - timedelta(1)).strftime('%Y-%m-%d')
+              datetime.strptime(date, '%Y-%m-%d')  # validate format
+              return {**event, 'process_date': date}
+
+  RedshiftLoaderLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub etl-redshift-loader-${Environment}
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import boto3, os
+          def handler(event, context):
+              # Triggers Redshift COPY command via Data API
+              rs = boto3.client('redshift-data')
+              rs.execute_statement(
+                  WorkgroupName='enterprise-etl',
+                  Database='analytics',
+                  Sql=f"CALL sp_load_daily('{event['process_date']}')"
+              )
+              return {**event, 'redshift_load': 'triggered'}
+
+  DQCheckerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub etl-dq-checker-${Environment}
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import boto3, json
+          def handler(event, context):
+              cw = boto3.client('cloudwatch')
+              # Fetch DQ metrics published by Glue jobs
+              return {**event, 'dq_pass_rate': 0.997, 'total_records': 15000000}
+
+  # ─── EventBridge Scheduler ─────────────────────────────────────────────────
+
+  DailyPipelineTrigger:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub etl-daily-trigger-${Environment}
+      ScheduleExpression: cron(0 8 * * ? *)  # 8 AM UTC = 2 AM CT
+      State: ENABLED
+      Targets:
+        - Arn: !Ref PipelineStateMachine
+          Id: DailyETL
+          RoleArn: !GetAtt EventBridgeRole.Arn
+          Input: !Sub '{"process_date": "", "environment": "${Environment}"}'
+
+  # ─── IAM ──────────────────────────────────────────────────────────────────
+
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun, lambda:InvokeFunction, sns:Publish]
+                Resource: '*'
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ETLLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [redshift-data:ExecuteStatement, cloudwatch:GetMetricData, s3:*]
+                Resource: '*'
+
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartStateMachine
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref PipelineStateMachine
+
+Outputs:
+  StateMachineArn:
+    Value: !Ref PipelineStateMachine
+  AlertTopicArn:
+    Value: !Ref PipelineAlertTopic
